@@ -1,0 +1,12 @@
+# Binaries
+/go-selfupdater
+/dist/
+
+# Test artifacts
+*.test
+*.out
+
+# Editor/OS
+.idea/
+.vscode/
+.DS_Store

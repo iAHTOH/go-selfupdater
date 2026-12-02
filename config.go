@@ -1,0 +1,111 @@
+// Package selfupdater provides a portable, framework-agnostic self-update
+// mechanism for self-hosted Go applications. It checks GitHub Releases for a
+// newer version, reports status, and (when running on a host with a writable
+// executable) downloads, verifies and swaps the running binary, then restarts.
+//
+// The package knows nothing about the host application's business logic. All
+// integration happens through Config and the Hooks interface.
+package selfupdater
+
+import (
+	"log/slog"
+	"net/http"
+	"time"
+)
+
+// DefaultCheckInterval is used when Config.CheckInterval is zero.
+const DefaultCheckInterval = 6 * time.Hour
+
+// Hooks lets the host application observe update events and react before a
+// restart. All fields are optional; nil hooks are ignored.
+type Hooks struct {
+	// OnUpdateAvailable is called by the background checker and by CheckNow
+	// whenever a newer version than the current one is discovered. It may be
+	// called from a background goroutine, so implementations must be
+	// concurrency-safe.
+	OnUpdateAvailable func(status Status)
+
+	// BeforeRestart is called right before the process is replaced during
+	// Apply. It gives the host a chance to close database connections, stop
+	// background workers and flush logs. Returning an error aborts the
+	// restart (the already-swapped binary stays in place and will be used on
+	// the next manual start).
+	BeforeRestart func() error
+}
+
+// Config configures an Updater. CurrentVersion, RepoOwner and RepoName are
+// required; everything else has sensible defaults.
+type Config struct {
+	// CurrentVersion is the version of the running binary (e.g. "1.4.2").
+	CurrentVersion string
+
+	// RepoOwner and RepoName identify the GitHub repository to query, e.g.
+	// "iAHTOH" and "go-selfupdater".
+	RepoOwner string
+	RepoName  string
+
+	// AssetPrefix is the prefix of the release asset filename used to locate
+	// the correct archive for the current OS/arch, e.g. "eopds" for assets
+	// named "eopds_1.4.2_linux_amd64.tar.gz". Optional; when empty the
+	// go-selfupdate default naming is used.
+	AssetPrefix string
+
+	// CheckInterval is how often the background checker runs. Zero means
+	// DefaultCheckInterval.
+	CheckInterval time.Duration
+
+	// AllowPreRelease includes pre-releases when looking for the latest
+	// version. Disabled by default.
+	AllowPreRelease bool
+
+	// GitHubToken is an optional personal access token used to raise the
+	// GitHub API rate limit or to access private repositories.
+	GitHubToken string
+
+	// HTTPClient is an optional HTTP client used for API calls and downloads.
+	// It is mainly useful to configure a proxy or to inject a stub in tests.
+	// When nil, http.DefaultClient is used.
+	HTTPClient *http.Client
+
+	// Hooks receives update callbacks. Optional.
+	Hooks Hooks
+
+	// Logger is the structured logger. When nil, slog.Default() is used.
+	Logger *slog.Logger
+}
+
+// Status is a snapshot of the updater state, safe to serialize to JSON and
+// to expose over HTTP.
+type Status struct {
+	// CurrentVersion is the version currently running.
+	CurrentVersion string `json:"current_version"`
+
+	// LatestVersion is the most recent version found on GitHub. Empty until
+	// the first successful check.
+	LatestVersion string `json:"latest_version"`
+
+	// UpdateAvailable reports whether LatestVersion is newer than
+	// CurrentVersion.
+	UpdateAvailable bool `json:"update_available"`
+
+	// InContainer reports whether the process runs inside a container. In a
+	// container the binary cannot be replaced in place, so only update
+	// notifications are possible.
+	InContainer bool `json:"in_container"`
+
+	// CanSelfUpdate reports whether applying an update is possible in this
+	// environment (not in a container and the executable is writable).
+	CanSelfUpdate bool `json:"can_self_update"`
+
+	// ReleaseURL is a link to the release page on GitHub.
+	ReleaseURL string `json:"release_url,omitempty"`
+
+	// ReleaseNotes is the release body (changelog) of the latest release.
+	ReleaseNotes string `json:"release_notes,omitempty"`
+
+	// LastCheckedAt is the time of the last check attempt.
+	LastCheckedAt time.Time `json:"last_checked_at,omitempty"`
+
+	// LastError is the error message of the most recent failed check, if any.
+	LastError string `json:"last_error,omitempty"`
+}
