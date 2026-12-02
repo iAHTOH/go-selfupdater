@@ -33,41 +33,86 @@ func TestInContainer_EnvOverride(t *testing.T) {
 	if !inContainer() {
 		t.Fatal("expected inContainer() = true with IN_CONTAINER=true")
 	}
-	t.Setenv("IN_CONTAINER", "")
-	// On a CI host without marker files this must be false. If the test runs
-	// inside Docker the marker files exist, so only assert the override path.
 }
 
-func TestIsWritable_ExistingFile(t *testing.T) {
+func TestFileWritable_ExistingFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "bin")
 	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !isWritable(path) {
+	if !fileWritable(path) {
 		t.Fatal("expected temp file to be writable")
 	}
 }
 
-func TestIsWritable_MissingFileParentDir(t *testing.T) {
+func TestFileWritable_MissingFileParentDir(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "does-not-exist")
-	if !isWritable(missing) {
+	if !fileWritable(missing) {
 		t.Fatal("expected writable temp dir to imply writable missing file")
 	}
 }
 
-func TestIsWritable_ReadOnlyDir(t *testing.T) {
+func TestDirWritable(t *testing.T) {
 	dir := t.TempDir()
-	ro := filepath.Join(dir, "ro")
-	if err := os.Mkdir(ro, 0o500); err != nil {
-		t.Fatal(err)
+	if !dirWritable(dir) {
+		t.Fatal("expected temp dir to be writable")
 	}
-	// Skip when running as root: root bypasses permission bits.
+}
+
+// TestCanReplace_ReadOnlyDir covers the key requirement: a writable
+// executable inside a non-writable directory cannot be replaced in place
+// (rename would fail), so canReplace must return false.
+func TestCanReplace_ReadOnlyDir(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root; permission bits are bypassed")
 	}
-	if isWritable(filepath.Join(ro, "bin")) {
-		t.Fatal("expected read-only dir to be non-writable")
+	base := t.TempDir()
+	ro := filepath.Join(base, "ro")
+	if err := os.Mkdir(ro, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a writable file first, then lock the directory down: the file
+	// mode is 0666 so only the directory blocks the rename.
+	bin := filepath.Join(ro, "bin")
+	if err := os.WriteFile(bin, []byte("x"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ro, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
+	if canReplace(bin) {
+		t.Fatal("canReplace must be false when the parent directory is not writable")
+	}
+}
+
+func TestCanReplace_WritableDirAndFile(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !canReplace(bin) {
+		t.Fatal("expected canReplace true for writable dir and file")
+	}
+}
+
+// TestCanReplace_ReadOnlyFileWritableDir documents that a read-only file is
+// still rejected by our strict policy (both file and dir must be writable).
+func TestCanReplace_ReadOnlyFileWritableDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root; permission bits are bypassed")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.WriteFile(bin, []byte("x"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(bin, 0o600) })
+	if canReplace(bin) {
+		t.Fatal("canReplace must be false when the executable itself is not writable")
 	}
 }

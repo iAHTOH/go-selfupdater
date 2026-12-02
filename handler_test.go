@@ -105,3 +105,30 @@ func TestApplyHandler_Success(t *testing.T) {
 		t.Fatalf("expected restarting status, got: %s", rec.Body.String())
 	}
 }
+
+func TestApplyHandler_InProgress(t *testing.T) {
+	u := newTestUpdater(t)
+	u.env = Environment{InContainer: false, Writable: true, ExecPath: "/tmp/bin"}
+	// Simulate an apply already running.
+	u.applying.Store(true)
+
+	rec := httptest.NewRecorder()
+	u.ApplyHandler()(rec, httptest.NewRequest(http.MethodPost, "/apply", nil))
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCheckHandler_InProgress(t *testing.T) {
+	u := newTestUpdater(t)
+	// Simulate a check already running.
+	u.checking.Store(true)
+
+	rec := httptest.NewRecorder()
+	u.CheckHandler()(rec, httptest.NewRequest(http.MethodPost, "/check", nil))
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+}

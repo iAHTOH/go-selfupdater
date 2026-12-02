@@ -206,3 +206,55 @@ func TestApply_BeforeRestartError(t *testing.T) {
 		t.Fatal("expected error from failed BeforeRestart hook")
 	}
 }
+
+// TestApply_Concurrent verifies that a second Apply while one is running
+// returns ErrUpdateInProgress instead of racing.
+func TestApply_Concurrent(t *testing.T) {
+	withFakeReleases(t, []selfupdate.SourceRelease{releaseWith("1.1.0")})
+	u := newTestUpdater(t)
+	u.env = Environment{InContainer: false, Writable: true, ExecPath: "/tmp/bin"}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	u.applyToFunc = func(ctx context.Context, _ *selfupdate.Release, _ string) error {
+		close(started)
+		<-release
+		return nil
+	}
+	u.restartFunc = func(string, []string) error { return nil }
+
+	go func() { _ = u.Apply(context.Background()) }()
+	<-started // first Apply is now blocked inside applyToFunc
+
+	if err := u.Apply(context.Background()); err != ErrUpdateInProgress {
+		t.Fatalf("second Apply() = %v, want ErrUpdateInProgress", err)
+	}
+
+	close(release) // let the first apply finish
+}
+
+// TestCheckNow_DuringApply verifies CheckNow returns ErrUpdateInProgress while
+// an apply is in flight.
+func TestCheckNow_DuringApply(t *testing.T) {
+	withFakeReleases(t, []selfupdate.SourceRelease{releaseWith("1.1.0")})
+	u := newTestUpdater(t)
+	u.env = Environment{InContainer: false, Writable: true, ExecPath: "/tmp/bin"}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	u.applyToFunc = func(context.Context, *selfupdate.Release, string) error {
+		close(started)
+		<-release
+		return nil
+	}
+	u.restartFunc = func(string, []string) error { return nil }
+
+	go func() { _ = u.Apply(context.Background()) }()
+	<-started
+
+	if _, err := u.CheckNow(context.Background()); err != ErrUpdateInProgress {
+		t.Fatalf("CheckNow() = %v, want ErrUpdateInProgress", err)
+	}
+
+	close(release)
+}

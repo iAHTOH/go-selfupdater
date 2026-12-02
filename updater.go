@@ -4,17 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/creativeprojects/go-selfupdate"
 )
 
-// newSource builds the release source. It is a package variable so tests can
-// replace it with a fake selfupdate.Source backed by an httptest server.
+// newSource builds the underlying release source (GitHub API). It is a
+// package variable so tests can replace it with a fake selfupdate.Source.
 var newSource = func(cfg Config) (selfupdate.Source, error) {
 	return selfupdate.NewGitHubSource(selfupdate.GitHubConfig{
 		APIToken: cfg.GitHubToken,
@@ -38,6 +41,55 @@ var newHTTPUpdater = func(src selfupdate.Source, cfg Config) (*selfupdate.Update
 	})
 }
 
+// httpSource wraps an underlying selfupdate.Source and downloads release
+// assets through an application-provided *http.Client (Config.HTTPClient),
+// so proxies and timeouts configured for the host application also apply to
+// binary downloads. Release listing is delegated to the wrapped source.
+type httpSource struct {
+	inner  selfupdate.Source
+	client *http.Client
+}
+
+// ListReleases delegates to the wrapped source.
+func (s *httpSource) ListReleases(ctx context.Context, repo selfupdate.Repository) ([]selfupdate.SourceRelease, error) {
+	return s.inner.ListReleases(ctx, repo)
+}
+
+// DownloadReleaseAsset downloads the requested asset (or validation asset)
+// using the configured HTTP client.
+func (s *httpSource) DownloadReleaseAsset(ctx context.Context, rel *selfupdate.Release, assetID int64) (io.ReadCloser, error) {
+	if rel == nil {
+		return nil, errors.New("nil release")
+	}
+	var url string
+	switch assetID {
+	case rel.AssetID:
+		url = rel.AssetURL
+	case rel.ValidationAssetID:
+		url = rel.ValidationAssetURL
+	default:
+		// Fall back to the primary asset for unknown IDs.
+		url = rel.AssetURL
+	}
+	if url == "" {
+		return nil, fmt.Errorf("asset %d: empty download URL", assetID)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("create download request: %w", err)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("download asset: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("download asset: unexpected status %d", resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
 // Updater checks for and applies updates. It is safe for concurrent use.
 type Updater struct {
 	cfg Config
@@ -49,9 +101,12 @@ type Updater struct {
 	// env is the detected runtime environment, computed once in New.
 	env Environment
 
-	// applying guards against concurrent Apply and restart requests.
-	applying  bool
-	applyDone chan struct{}
+	// applying is set while Apply is running, to reject concurrent applies
+	// (e.g. a double click in the UI).
+	applying atomic.Bool
+	// checking is set while a CheckNow is in flight, to avoid overlapping
+	// checks from the background loop and manual requests.
+	checking atomic.Bool
 
 	// restartFunc performs the process restart. Overridable in tests.
 	restartFunc func(execPath string, args []string) error
@@ -94,6 +149,14 @@ func New(cfg Config) (*Updater, error) {
 	return u, nil
 }
 
+// client returns the HTTP client to use, falling back to http.DefaultClient.
+func (u *Updater) client() *http.Client {
+	if u.cfg.HTTPClient != nil {
+		return u.cfg.HTTPClient
+	}
+	return http.DefaultClient
+}
+
 // Status returns the cached status snapshot.
 func (u *Updater) Status() Status {
 	u.mu.RLock()
@@ -102,7 +165,16 @@ func (u *Updater) Status() Status {
 }
 
 // CheckNow performs a synchronous update check and updates the cached status.
+// It returns ErrUpdateInProgress when another check or apply is running.
 func (u *Updater) CheckNow(ctx context.Context) (Status, error) {
+	if u.applying.Load() {
+		return u.Status(), ErrUpdateInProgress
+	}
+	if !u.checking.CompareAndSwap(false, true) {
+		return u.Status(), ErrUpdateInProgress
+	}
+	defer u.checking.Store(false)
+
 	rel, err := u.fetchLatest(ctx)
 	if err != nil {
 		u.mu.Lock()
@@ -158,15 +230,16 @@ func (u *Updater) runCheck(ctx context.Context) {
 	// loop forever.
 	checkCtx, cancel := context.WithTimeout(ctx, u.cfg.CheckInterval)
 	defer cancel()
-	if _, err := u.CheckNow(checkCtx); err != nil {
+	if _, err := u.CheckNow(checkCtx); err != nil && !errors.Is(err, ErrUpdateInProgress) {
 		u.log.Warn("self-update check failed", "error", err)
 	}
 }
 
 // Apply downloads, verifies and swaps the running binary with the latest
 // release, then schedules a restart. It returns ErrInContainer or
-// ErrNotWritable when the environment does not allow an in-place update, and
-// ErrNoUpdate when there is nothing to apply.
+// ErrNotWritable when the environment does not allow an in-place update,
+// ErrNoUpdate when there is nothing to apply, and ErrUpdateInProgress when an
+// apply is already running.
 //
 // Apply returns as soon as the binary has been replaced; the actual restart is
 // performed from a short-lived goroutine after Apply returns, so an HTTP
@@ -180,52 +253,43 @@ func (u *Updater) Apply(ctx context.Context) error {
 		}
 		return ErrNotWritable
 	}
-
-	u.mu.Lock()
-	if u.applying {
-		u.mu.Unlock()
-		return errors.New("self-updater: apply already in progress")
+	if !u.applying.CompareAndSwap(false, true) {
+		return ErrUpdateInProgress
 	}
-	u.applying = true
-	u.applyDone = make(chan struct{})
-	done := u.applyDone
-	u.mu.Unlock()
-
-	restartErr := func() error {
-		defer close(done)
-		rel, err := u.fetchLatest(ctx)
-		if err != nil {
-			return err
+	// On success we never clear applying: the process is about to be replaced.
+	// On any error we must release the flag so a retry is possible.
+	releaseOnError := true
+	defer func() {
+		if releaseOnError {
+			u.applying.Store(false)
 		}
-		if rel == nil || !rel.GreaterThan(u.cfg.CurrentVersion) {
-			return ErrNoUpdate
-		}
-
-		if err := u.applyBinary(ctx, rel); err != nil {
-			return err
-		}
-
-		u.mu.Lock()
-		u.status.LatestVersion = rel.Version()
-		u.status.UpdateAvailable = false
-		u.mu.Unlock()
-
-		if u.cfg.Hooks.BeforeRestart != nil {
-			if err := u.cfg.Hooks.BeforeRestart(); err != nil {
-				return fmt.Errorf("before restart: %w", err)
-			}
-		}
-		return nil
 	}()
 
-	if restartErr != nil {
-		u.mu.Lock()
-		u.applying = false
-		u.mu.Unlock()
-		return restartErr
+	rel, err := u.fetchLatest(ctx)
+	if err != nil {
+		return err
+	}
+	if rel == nil || !rel.GreaterThan(u.cfg.CurrentVersion) {
+		return ErrNoUpdate
+	}
+
+	if err := u.applyBinary(ctx, rel); err != nil {
+		return err
+	}
+
+	u.mu.Lock()
+	u.status.LatestVersion = rel.Version()
+	u.status.UpdateAvailable = false
+	u.mu.Unlock()
+
+	if u.cfg.Hooks.BeforeRestart != nil {
+		if err := u.cfg.Hooks.BeforeRestart(); err != nil {
+			return fmt.Errorf("before restart: %w", err)
+		}
 	}
 
 	// Schedule the restart after the caller has had a chance to respond.
+	releaseOnError = false
 	execPath := u.env.ExecPath
 	args := os.Args
 	go func() {
@@ -241,10 +305,12 @@ func (u *Updater) Apply(ctx context.Context) error {
 
 // fetchLatest resolves the latest release (or nil when none is newer).
 func (u *Updater) fetchLatest(ctx context.Context) (*selfupdate.Release, error) {
-	src, err := newSource(u.cfg)
+	inner, err := newSource(u.cfg)
 	if err != nil {
 		return nil, fmt.Errorf("build source: %w", err)
 	}
+	src := selfupdate.Source(&httpSource{inner: inner, client: u.client()})
+
 	up, err := newHTTPUpdater(src, u.cfg)
 	if err != nil {
 		return nil, fmt.Errorf("build updater: %w", err)
@@ -269,22 +335,22 @@ func (u *Updater) fetchLatest(ctx context.Context) (*selfupdate.Release, error) 
 
 // applyBinary downloads and replaces the binary with the release rel.
 func (u *Updater) applyBinary(ctx context.Context, rel *selfupdate.Release) error {
-	apply := u.applyToFunc
-	if apply == nil {
-		apply = func(ctx context.Context, rel *selfupdate.Release, path string) error {
-			src, err := newSource(u.cfg)
-			if err != nil {
-				return err
-			}
-			up, err := newHTTPUpdater(src, u.cfg)
-			if err != nil {
-				return err
-			}
-			return up.UpdateTo(ctx, rel, path)
-		}
+	if u.applyToFunc != nil {
+		u.log.Info("applying self-update", "version", rel.Version(), "path", u.env.ExecPath)
+		return u.applyToFunc(ctx, rel, u.env.ExecPath)
+	}
+
+	inner, err := newSource(u.cfg)
+	if err != nil {
+		return fmt.Errorf("build source: %w", err)
+	}
+	src := selfupdate.Source(&httpSource{inner: inner, client: u.client()})
+	up, err := newHTTPUpdater(src, u.cfg)
+	if err != nil {
+		return fmt.Errorf("build updater: %w", err)
 	}
 	u.log.Info("applying self-update", "version", rel.Version(), "path", u.env.ExecPath)
-	return apply(ctx, rel, u.env.ExecPath)
+	return up.UpdateTo(ctx, rel, u.env.ExecPath)
 }
 
 func (u *Updater) buildStatus(rel *selfupdate.Release) Status {

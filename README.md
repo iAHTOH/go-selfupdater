@@ -94,8 +94,8 @@ func main() {
 | Method | Handler         | Description                                                      | Responses |
 |--------|-----------------|------------------------------------------------------------------|-----------|
 | GET    | `StatusHandler` | Cached `Status` as JSON                                          | `200` |
-| POST   | `CheckHandler`  | Force a check now, returns the new `Status`                      | `200`, `502` (with `error`), `405` |
-| POST   | `ApplyHandler`  | Download + verify + swap binary, schedule restart                | `202` restarting, `400` (in container / not writable), `409` no update, `405` |
+| POST   | `CheckHandler`  | Force a check now, returns the new `Status`                      | `200`, `409` (already in progress), `502` (with `error`), `405` |
+| POST   | `ApplyHandler`  | Download + verify + swap binary, schedule restart                | `202` restarting, `400` (in container / not writable), `409` no update / already in progress, `405` |
 
 `GET /api/version` example:
 
@@ -150,8 +150,11 @@ release:
 
 - **In container**: `/.dockerenv`, `/run/.containerenv`, or `IN_CONTAINER=true`.
 - **Writable executable**: POSIX `access(2)` check on the resolved executable
-  path (symlinks resolved, so systemd symlinked installs work), with a
-  write-open fallback and a parent-directory check when the file is absent.
+  path (symlinks resolved via `filepath.EvalSymlinks`, so systemd symlinked
+  installs work). Both the executable file **and its parent directory** must
+  be writable: on Linux a running binary cannot be overwritten directly
+  (`ETXTBSY`), so the updater writes a temporary file next to it and renames
+  it over the original, which requires a writable directory.
 - **`CanSelfUpdate`** is `true` only when **not** in a container **and** the
   executable is writable.
 

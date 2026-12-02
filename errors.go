@@ -14,6 +14,10 @@ var (
 	// ErrNoUpdate is returned by Apply when no update is available.
 	ErrNoUpdate = errors.New("self-updater: no update available")
 
+	// ErrUpdateInProgress is returned by Apply (and CheckNow) when another
+	// update operation is already running.
+	ErrUpdateInProgress = errors.New("self-updater: update already in progress")
+
 	// ErrNotConfigured is returned when a required Config field is missing.
 	ErrNotConfigured = errors.New("self-updater: config is incomplete (need CurrentVersion, RepoOwner, RepoName)")
 )

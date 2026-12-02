@@ -30,9 +30,15 @@ func (u *Updater) CheckHandler() http.HandlerFunc {
 
 		st, err := u.CheckNow(ctx)
 		if err != nil {
-			// Return the status along with the error so clients can display
-			// the last known state and the failure reason.
-			writeJSON(w, http.StatusBadGateway, struct {
+			// A concurrent check/apply is a client-visible conflict; anything
+			// else is an upstream (GitHub) failure reported as Bad Gateway.
+			// The status is always included so clients can show the last
+			// known state together with the error.
+			code := http.StatusBadGateway
+			if errors.Is(err, ErrUpdateInProgress) {
+				code = http.StatusConflict
+			}
+			writeJSON(w, code, struct {
 				Status
 				Error string `json:"error"`
 			}{Status: st, Error: err.Error()})
@@ -76,7 +82,7 @@ func (u *Updater) ApplyHandler() http.HandlerFunc {
 		if err := u.Apply(ctx); err != nil {
 			status := http.StatusInternalServerError
 			switch {
-			case errors.Is(err, ErrNoUpdate):
+			case errors.Is(err, ErrNoUpdate), errors.Is(err, ErrUpdateInProgress):
 				status = http.StatusConflict
 			case errors.Is(err, ErrInContainer), errors.Is(err, ErrNotWritable):
 				status = http.StatusBadRequest
