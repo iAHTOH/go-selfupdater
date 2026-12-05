@@ -8,9 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `Status.Changelog`: release body with the GoReleaser footer (update
-  instructions after the `────────────` separator) stripped, plus exported
-  helper `Changelog(body string) string`.
+- `Status.Changelog`: release body prepared for display, plus exported
+  helpers `Changelog(body string) string` (defaults) and
+  `FormatChangelog(body string, ChangelogOptions) string` (configurable).
+  By default the GoReleaser footer, markdown headings, commit hashes, merge
+  commits and release/chore noise are stripped.
+- `Config.Changelog` / `ChangelogOptions` with `KeepFooter`, `KeepHeadings`,
+  `KeepHashes`, `KeepMergeCommits`, `KeepNoise`: anyone using the library
+  chooses how clean the changelog is (zero value = clean).
 - `Status.RecentReleases` with `ReleaseInfo` entries: the newest releases are
   cached on every successful check, so a UI can show changelogs of several
   versions without extra GitHub API calls (`StatusReleaseLimit` caps the list

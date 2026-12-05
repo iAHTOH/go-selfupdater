@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -396,7 +397,7 @@ func (u *Updater) fetchReleases(ctx context.Context) ([]ReleaseInfo, error) {
 		out = append(out, ReleaseInfo{
 			Version:     strings.TrimPrefix(r.GetTagName(), "v"),
 			Name:        r.GetName(),
-			Notes:       Changelog(r.GetReleaseNotes()),
+			Notes:       FormatChangelog(r.GetReleaseNotes(), u.cfg.Changelog),
 			URL:         r.GetURL(),
 			PublishedAt: r.GetPublishedAt(),
 			Prerelease:  pre,
@@ -442,7 +443,7 @@ func (u *Updater) buildStatus(rel *selfupdate.Release) Status {
 	st.UpdateAvailable = rel.GreaterThan(u.cfg.CurrentVersion)
 	st.ReleaseURL = rel.URL
 	st.ReleaseNotes = rel.ReleaseNotes
-	st.Changelog = Changelog(rel.ReleaseNotes)
+	st.Changelog = FormatChangelog(rel.ReleaseNotes, u.cfg.Changelog)
 	return st
 }
 
@@ -450,20 +451,113 @@ func (u *Updater) buildStatus(rel *selfupdate.Release) Status {
 // релиза (инструкции по обновлению, см. .goreleaser.yaml → release.footer).
 const footerSeparator = "────────────"
 
-// Changelog returns the changelog part of a release body: everything before
-// the GoReleaser footer separator. When the separator is absent the body is
-// returned unchanged.
+// hashPrefixRe matches the short commit hash GoReleaser puts in front of every
+// changelog entry ("* 9fad0be fix: ...").
+var hashPrefixRe = regexp.MustCompile(`^\s*([*+-]\s+)?[0-9a-f]{7,40}\s+`)
+
+// Changelog returns the changelog of a release body using the default options
+// (footer, headings, commit hashes, merge commits and release noise are
+// stripped). See FormatChangelog for the configurable version.
 func Changelog(body string) string {
+	return FormatChangelog(body, DefaultChangelogOptions())
+}
+
+// FormatChangelog turns a release body into a human-readable changelog,
+// dropping everything that carries no information for a reader: the
+// GoReleaser footer, markdown headings, commit hashes before each entry,
+// merge commits and release/chore noise (unless opts keeps them).
+//
+// List markers are preserved, so a UI can render the result as a plain
+// pre-formatted block and still get a tidy list. When every entry is filtered
+// out the result is empty.
+func FormatChangelog(body string, opts ChangelogOptions) string {
+	if !opts.KeepFooter {
+		body = stripFooter(body)
+	}
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			out = append(out, "")
+			continue
+		}
+		if !opts.KeepHeadings && strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !opts.KeepHashes {
+			// "9fad0be fix: x" или "* 9fad0be fix: x" — снимаем хеш,
+			// маркер списка оставляем.
+			if loc := hashPrefixRe.FindStringIndex(trimmed); loc != nil {
+				marker := ""
+				if m := hashPrefixRe.FindStringSubmatch(trimmed); len(m) > 1 {
+					marker = strings.TrimSpace(m[1])
+				}
+				rest := strings.TrimSpace(trimmed[loc[1]:])
+				if marker != "" {
+					trimmed = marker + " " + rest
+				} else {
+					trimmed = rest
+				}
+			}
+		}
+		if isChangelogNoise(trimmed, opts) {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return tidyBlankLines(out)
+}
+
+// isChangelogNoise reports whether a changelog entry should be dropped:
+// merge commits and release/technical noise unless opts keeps them.
+func isChangelogNoise(entry string, opts ChangelogOptions) bool {
+	text := strings.TrimLeft(entry, "*+- \t")
+	lower := strings.ToLower(text)
+	if !opts.KeepMergeCommits && strings.HasPrefix(lower, "merge ") {
+		return true
+	}
+	if opts.KeepNoise {
+		return false
+	}
+	for _, prefix := range []string{"chore(release)", "chore:", "docs:", "ci:", "test:", "build:"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripFooter cuts the GoReleaser footer off a release body.
+func stripFooter(body string) string {
 	for _, line := range strings.Split(body, "\n") {
 		if strings.Contains(line, footerSeparator) {
 			idx := strings.Index(body, line)
 			if idx <= 0 {
 				return ""
 			}
-			return strings.TrimSpace(body[:idx])
+			return body[:idx]
 		}
 	}
-	return strings.TrimSpace(body)
+	return body
+}
+
+// tidyBlankLines collapses runs of blank lines and trims the edges.
+func tidyBlankLines(lines []string) string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if line == "" && len(out) > 0 && out[len(out)-1] == "" {
+			continue
+		}
+		out = append(out, line)
+	}
+	for len(out) > 0 && out[0] == "" {
+		out = out[1:]
+	}
+	for len(out) > 0 && out[len(out)-1] == "" {
+		out = out[:len(out)-1]
+	}
+	return strings.Join(out, "\n")
 }
 
 // regexpQuote escapes meta-characters so asset prefix matching is literal.

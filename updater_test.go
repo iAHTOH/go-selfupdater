@@ -2,6 +2,7 @@ package selfupdater
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -274,16 +275,43 @@ func TestCheckNow_DuringApply(t *testing.T) {
 	close(release)
 }
 
-// TestChangelog проверяет отсечение футера GoReleaser от тела релиза.
+// TestChangelog проверяет чистку тела релиза по умолчанию: без футера,
+// заголовков, хешей, merge-коммитов и технического шума.
 func TestChangelog(t *testing.T) {
-	body := "## Что нового\n\n- фикс ролей\n\n────────────\n\n### Как обновиться\n\ndocker pull ..."
-	got := Changelog(body)
-	want := "## Что нового\n\n- фикс ролей"
-	if got != want {
+	body := "## Changelog\n" +
+		"* 9fad0bec38dedbc462baf4e32b90fce5de0d5d7e Merge branch 'dev': «Что нового»\n" +
+		"* 8e294604a8d7c235e0c2c555c53727d098fe78ab chore(release): 0.1.7\n" +
+		"* 234cde0e92496346526e05458f9661e6ef8d342f feat(ui): «Что нового» — обычная кнопка\n" +
+		"\n────────────\n\n### Как обновиться\n\ndocker pull ..."
+	want := "* feat(ui): «Что нового» — обычная кнопка"
+	if got := Changelog(body); got != want {
 		t.Fatalf("Changelog = %q, want %q", got, want)
 	}
-	if Changelog("только changelog") != "только changelog" {
-		t.Fatal("тело без футера должно возвращаться как есть")
+	if Changelog("фикс ролей") != "фикс ролей" {
+		t.Fatal("текст без разметки должен возвращаться как есть")
+	}
+	if Changelog("* chore: x\n* ci: y\n") != "" {
+		t.Fatal("только шум — пустой результат")
+	}
+}
+
+// TestFormatChangelogOptions проверяет, что всё можно вернуть настройками.
+func TestFormatChangelogOptions(t *testing.T) {
+	body := "## Changelog\n* abcdef1 Merge branch 'dev': x\n* 1234567 chore(release): 1.0.1\nfoo\n────────────\nfooter"
+	all := FormatChangelog(body, ChangelogOptions{
+		KeepFooter: true, KeepHeadings: true, KeepHashes: true,
+		KeepMergeCommits: true, KeepNoise: true,
+	})
+	if !strings.Contains(all, "## Changelog") || !strings.Contains(all, "abcdef1 Merge") ||
+		!strings.Contains(all, "1234567 chore(release)") || !strings.Contains(all, "footer") {
+		t.Fatalf("Keep* должны сохранять всё, получено %q", all)
+	}
+	// Маркер списка сохраняется, хеш снимается.
+	if got := FormatChangelog("* abcdef1 fix: x", DefaultChangelogOptions()); got != "* fix: x" {
+		t.Fatalf("got %q, want \"* fix: x\"", got)
+	}
+	if got := FormatChangelog("abcdef1 fix: x", DefaultChangelogOptions()); got != "fix: x" {
+		t.Fatalf("got %q, want \"fix: x\"", got)
 	}
 }
 

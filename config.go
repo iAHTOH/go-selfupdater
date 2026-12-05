@@ -58,6 +58,12 @@ type Config struct {
 	// version. Disabled by default.
 	AllowPreRelease bool
 
+	// Changelog controls how Status.Changelog and ReleaseInfo.Notes are
+	// produced from the release body. The zero value means
+	// DefaultChangelogOptions(): strip the GoReleaser footer and tidy the
+	// text (drop headings, commit hashes, merge/release noise).
+	Changelog ChangelogOptions
+
 	// GitHubToken is an optional personal access token used to raise the
 	// GitHub API rate limit or to access private repositories.
 	GitHubToken string
@@ -77,6 +83,37 @@ type Config struct {
 // StatusReleaseLimit is the maximum number of releases kept in
 // Status.RecentReleases.
 const StatusReleaseLimit = 8
+
+// ChangelogOptions controls how a release body is turned into a changelog for
+// display. Every option is independent; the zero value is treated as
+// DefaultChangelogOptions() so the default output is already tidy.
+type ChangelogOptions struct {
+	// KeepFooter keeps the GoReleaser footer (everything after the "────"
+	// separator, usually update instructions). Off by default: the UI has its
+	// own update instructions.
+	KeepFooter bool
+
+	// KeepHeadings keeps markdown headings ("## Changelog", "### Added").
+	// Off by default: in a small UI panel they repeat the panel title.
+	KeepHeadings bool
+
+	// KeepHashes keeps commit hashes ("9fad0bec…") that GoReleaser prepends
+	// to each entry. Off by default: they are noise for a human reader.
+	KeepHashes bool
+
+	// KeepMergeCommits keeps entries whose text starts with "Merge ".
+	// Off by default.
+	KeepMergeCommits bool
+
+	// KeepNoise keeps release/chore noise entries ("chore(release): 1.2.3",
+	// "docs:", "ci:", "test:"). Off by default.
+	KeepNoise bool
+}
+
+// DefaultChangelogOptions returns the defaults used when
+// Config.Changelog is the zero value: footer, headings, hashes, merge
+// commits and release noise are all stripped.
+func DefaultChangelogOptions() ChangelogOptions { return ChangelogOptions{} }
 
 // ReleaseInfo is a single release entry of a release listing (for changelogs).
 type ReleaseInfo struct {

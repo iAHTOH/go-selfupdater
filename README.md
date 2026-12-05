@@ -24,6 +24,32 @@ The library knows nothing about your application. Everything is wired through
   Windows fallback.
 - Connection-friendly: `Apply` swaps the binary and schedules the restart
   asynchronously, so an HTTP handler can still write its response first.
+- Tidy changelogs (`Status.Changelog`, `Status.RecentReleases`): the
+  GoReleaser footer, markdown headings, commit hashes, merge commits and
+  release/chore noise are stripped — every step is configurable through
+  `Config.Changelog`.
+
+## Changelog in the status
+
+`Status.Changelog` is the latest release body prepared for display, and
+`Status.RecentReleases` keeps the newest releases (up to
+`StatusReleaseLimit`, filled by the same request that detects the latest
+version — no extra API calls). Both go through `FormatChangelog`, whose
+output is clean by default:
+
+```go
+// Default: only what a reader needs.
+st.Changelog // "* feat(ui): tidy changelog"
+
+// Keep any of the parts back, e.g. commit hashes and headings:
+upd, _ := selfupdater.New(selfupdater.Config{
+	// ...
+	Changelog: selfupdater.ChangelogOptions{KeepHashes: true, KeepHeadings: true},
+})
+```
+
+Options: `KeepFooter`, `KeepHeadings`, `KeepHashes`, `KeepMergeCommits`,
+`KeepNoise`. The zero value is `DefaultChangelogOptions()` (all stripped).
 
 ## Requirements
 
