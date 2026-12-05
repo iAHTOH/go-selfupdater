@@ -28,6 +28,21 @@ func withFakeReleases(t *testing.T, releases []selfupdate.SourceRelease) {
 	newHTTPUpdater = func(src selfupdate.Source, _ Config) (*selfupdate.Updater, error) {
 		return selfupdate.NewUpdater(selfupdate.Config{Source: src})
 	}
+	// Отдаём релизы и для кэша списка «Что нового» (без сети).
+	origList := listReleasesForTests
+	listReleasesForTests = func(Config) ([]ReleaseInfo, error) {
+		out := make([]ReleaseInfo, 0, len(releases))
+		for _, r := range releases {
+			out = append(out, ReleaseInfo{
+				Version: r.GetTagName(),
+				Name:    r.GetName(),
+				Notes:   Changelog(r.GetReleaseNotes()),
+				URL:     r.GetURL(),
+			})
+		}
+		return out, nil
+	}
+	t.Cleanup(func() { listReleasesForTests = origList })
 }
 
 // releaseWith returns a fake release tagged tag with a matching linux/amd64 asset.
@@ -257,4 +272,46 @@ func TestCheckNow_DuringApply(t *testing.T) {
 	}
 
 	close(release)
+}
+
+// TestChangelog проверяет отсечение футера GoReleaser от тела релиза.
+func TestChangelog(t *testing.T) {
+	body := "## Что нового\n\n- фикс ролей\n\n────────────\n\n### Как обновиться\n\ndocker pull ..."
+	got := Changelog(body)
+	want := "## Что нового\n\n- фикс ролей"
+	if got != want {
+		t.Fatalf("Changelog = %q, want %q", got, want)
+	}
+	if Changelog("только changelog") != "только changelog" {
+		t.Fatal("тело без футера должно возвращаться как есть")
+	}
+}
+
+// TestCheckNow_RecentReleases проверяет, что список релизов кэшируется для
+// панели «Что нового» (несколько версий) и что футер вырезан.
+func TestCheckNow_RecentReleases(t *testing.T) {
+	rel := releaseWith("1.1.0")
+	if fr, ok := rel.(fakeRelease); ok {
+		fr.notes = "change in 1.1.0\n────────────\nfooter"
+		rel = fr
+	}
+	withFakeReleases(t, []selfupdate.SourceRelease{rel, releaseWith("1.0.0")})
+	u := newTestUpdater(t)
+
+	st, err := u.CheckNow(context.Background())
+	if err != nil {
+		t.Fatalf("CheckNow: %v", err)
+	}
+	if len(st.RecentReleases) != 2 {
+		t.Fatalf("RecentReleases = %d, want 2", len(st.RecentReleases))
+	}
+	if st.RecentReleases[0].Version != "1.1.0" {
+		t.Fatalf("первый релиз = %q, want 1.1.0", st.RecentReleases[0].Version)
+	}
+	if st.RecentReleases[0].Notes != "change in 1.1.0" {
+		t.Fatalf("Notes = %q", st.RecentReleases[0].Notes)
+	}
+	if st.Changelog != "change in 1.1.0" {
+		t.Fatalf("Changelog = %q", st.Changelog)
+	}
 }

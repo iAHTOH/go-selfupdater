@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `Status.Changelog`: release body with the GoReleaser footer (update
+  instructions after the `────────────` separator) stripped, plus exported
+  helper `Changelog(body string) string`.
+- `Status.RecentReleases` with `ReleaseInfo` entries: the newest releases are
+  cached on every successful check, so a UI can show changelogs of several
+  versions without extra GitHub API calls (`StatusReleaseLimit` caps the list
+  at 8; drafts and, unless allowed, pre-releases are skipped).
 - `ErrUpdateInProgress`: `Apply` and `CheckNow` reject concurrent calls;
   `ApplyHandler`/`CheckHandler` respond with `409 Conflict`.
 - `httpSource`: release asset downloads go through `Config.HTTPClient`

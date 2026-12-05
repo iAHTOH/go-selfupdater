@@ -74,6 +74,26 @@ type Config struct {
 	Logger *slog.Logger
 }
 
+// StatusReleaseLimit is the maximum number of releases kept in
+// Status.RecentReleases.
+const StatusReleaseLimit = 8
+
+// ReleaseInfo is a single release entry of a release listing (for changelogs).
+type ReleaseInfo struct {
+	// Version is the tag with a leading "v" stripped (e.g. "0.1.6").
+	Version string `json:"version"`
+	// Name is the release title as set on GitHub.
+	Name string `json:"name,omitempty"`
+	// Notes is the changelog part of the release body (footer stripped).
+	Notes string `json:"notes,omitempty"`
+	// URL is the release page on GitHub.
+	URL string `json:"url,omitempty"`
+	// PublishedAt is the publication time.
+	PublishedAt time.Time `json:"published_at,omitempty"`
+	// Prerelease is set for alpha/beta/rc releases.
+	Prerelease bool `json:"prerelease,omitempty"`
+}
+
 // Status is a snapshot of the updater state, safe to serialize to JSON and
 // to expose over HTTP.
 type Status struct {
@@ -101,7 +121,18 @@ type Status struct {
 	ReleaseURL string `json:"release_url,omitempty"`
 
 	// ReleaseNotes is the release body (changelog) of the latest release.
+	// GoReleaser appends a footer (update instructions) to the body after a
+	// separator line; Changelog holds only the changelog part.
 	ReleaseNotes string `json:"release_notes,omitempty"`
+
+	// Changelog is ReleaseNotes without the GoReleaser footer.
+	Changelog string `json:"changelog,omitempty"`
+
+	// RecentReleases lists the newest releases, newest first (at most
+	// StatusReleaseLimit entries). Filled from the release listing done for
+	// the latest-version detection, so showing several changelogs costs no
+	// extra API requests.
+	RecentReleases []ReleaseInfo `json:"recent_releases,omitempty"`
 
 	// LastCheckedAt is the time of the last check attempt.
 	LastCheckedAt time.Time `json:"last_checked_at,omitempty"`

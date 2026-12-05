@@ -114,6 +114,9 @@ type Updater struct {
 	applyToFunc func(ctx context.Context, rel *selfupdate.Release, path string) error
 	// detectLatestFunc finds the latest release. Overridable in tests.
 	detectLatestFunc func(ctx context.Context, up *selfupdate.Updater, slug selfupdate.RepositorySlug) (*selfupdate.Release, bool, error)
+	// listReleasesFunc lists published releases for the changelog panel.
+	// Overridable in tests. Returned newest first.
+	listReleasesFunc func(ctx context.Context) ([]ReleaseInfo, error)
 }
 
 // New creates an Updater from cfg, validating required fields and detecting
@@ -185,7 +188,13 @@ func (u *Updater) CheckNow(ctx context.Context) (Status, error) {
 		return st, err
 	}
 
+	// Кэш списка релизов переживает пересборку статуса (панель «Что нового»).
+	u.mu.RLock()
+	recent := u.status.RecentReleases
+	u.mu.RUnlock()
+
 	st := u.buildStatus(rel)
+	st.RecentReleases = recent
 	u.mu.Lock()
 	u.status = st
 	u.mu.Unlock()
@@ -303,7 +312,8 @@ func (u *Updater) Apply(ctx context.Context) error {
 	return nil
 }
 
-// fetchLatest resolves the latest release (or nil when none is newer).
+// fetchLatest resolves the latest release (or nil when none is newer) and
+// refreshes the cached release listing used for changelogs.
 func (u *Updater) fetchLatest(ctx context.Context) (*selfupdate.Release, error) {
 	inner, err := newSource(u.cfg)
 	if err != nil {
@@ -330,7 +340,72 @@ func (u *Updater) fetchLatest(ctx context.Context) (*selfupdate.Release, error) 
 	if !found || rel == nil {
 		return nil, nil
 	}
+	u.refreshReleases(ctx)
 	return rel, nil
+}
+
+// refreshReleases updates the cached release listing used by the changelog
+// panel. Failures are not fatal: a missing changelog must not break the
+// update check itself, so errors are only logged.
+func (u *Updater) refreshReleases(ctx context.Context) {
+	list := u.listReleasesFunc
+	if list == nil {
+		list = u.fetchReleases
+	}
+	rels, err := list(ctx)
+	if err != nil {
+		u.log.Warn("list releases", "error", err)
+		return
+	}
+	if len(rels) == 0 {
+		return
+	}
+	u.mu.Lock()
+	u.status.RecentReleases = rels
+	u.mu.Unlock()
+}
+
+// listReleasesForTests — подмена источника списка релизов в тестах.
+// nil в продакшене (список запрашивается у GitHub).
+var listReleasesForTests func(Config) ([]ReleaseInfo, error)
+
+// fetchReleases lists published releases (newest first) for the changelog
+// panel, honoring Config.AllowPreRelease and StatusReleaseLimit.
+func (u *Updater) fetchReleases(ctx context.Context) ([]ReleaseInfo, error) {
+	if listReleasesForTests != nil {
+		return listReleasesForTests(u.cfg)
+	}
+	inner, err := newSource(u.cfg)
+	if err != nil {
+		return nil, fmt.Errorf("build source: %w", err)
+	}
+	slug := selfupdate.ParseSlug(u.cfg.RepoOwner + "/" + u.cfg.RepoName)
+	rels, err := inner.ListReleases(ctx, slug)
+	if err != nil {
+		return nil, fmt.Errorf("list releases: %w", err)
+	}
+	out := make([]ReleaseInfo, 0, len(rels))
+	for _, r := range rels {
+		if r == nil || r.GetDraft() {
+			continue
+		}
+		pre := r.GetPrerelease()
+		if pre && !u.cfg.AllowPreRelease {
+			continue
+		}
+		out = append(out, ReleaseInfo{
+			Version:     strings.TrimPrefix(r.GetTagName(), "v"),
+			Name:        r.GetName(),
+			Notes:       Changelog(r.GetReleaseNotes()),
+			URL:         r.GetURL(),
+			PublishedAt: r.GetPublishedAt(),
+			Prerelease:  pre,
+		})
+		if len(out) >= StatusReleaseLimit {
+			break
+		}
+	}
+	return out, nil
 }
 
 // applyBinary downloads and replaces the binary with the release rel.
@@ -367,7 +442,28 @@ func (u *Updater) buildStatus(rel *selfupdate.Release) Status {
 	st.UpdateAvailable = rel.GreaterThan(u.cfg.CurrentVersion)
 	st.ReleaseURL = rel.URL
 	st.ReleaseNotes = rel.ReleaseNotes
+	st.Changelog = Changelog(rel.ReleaseNotes)
 	return st
+}
+
+// footerSeparator — строка-разделитель, которой GoReleaser отделяет футер
+// релиза (инструкции по обновлению, см. .goreleaser.yaml → release.footer).
+const footerSeparator = "────────────"
+
+// Changelog returns the changelog part of a release body: everything before
+// the GoReleaser footer separator. When the separator is absent the body is
+// returned unchanged.
+func Changelog(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		if strings.Contains(line, footerSeparator) {
+			idx := strings.Index(body, line)
+			if idx <= 0 {
+				return ""
+			}
+			return strings.TrimSpace(body[:idx])
+		}
+	}
+	return strings.TrimSpace(body)
 }
 
 // regexpQuote escapes meta-characters so asset prefix matching is literal.
